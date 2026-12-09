@@ -1,6 +1,6 @@
 """Structured session/message history for LLM conversations."""
 
-from collections import List
+from std.collections import List
 
 from .types import OpenRouterToolCall
 
@@ -13,13 +13,13 @@ struct SessionMessage(Copyable):
     var tool_call_id: String
     var tool_calls: List[OpenRouterToolCall]
 
-    fn __init__(out self):
+    def __init__(out self):
         self.role = ""
         self.content = ""
         self.tool_call_id = ""
         self.tool_calls = List[OpenRouterToolCall]()
 
-    fn __init__(
+    def __init__(
         out self,
         role: String,
         content: String = "",
@@ -37,24 +37,24 @@ struct SessionHistory:
 
     var messages: List[SessionMessage]
 
-    fn __init__(out self):
+    def __init__(out self):
         self.messages = List[SessionMessage]()
 
-    fn append_message(mut self, message: SessionMessage):
+    def append_message(mut self, message: SessionMessage):
         self.messages.append(message.copy())
 
-    fn append_user(mut self, content: String):
+    def append_user(mut self, content: String):
         self.messages.append(SessionMessage("user", content))
 
-    fn append_system(mut self, content: String):
+    def append_system(mut self, content: String):
         self.messages.append(SessionMessage("system", content))
 
-    fn append_assistant_text(mut self, content: String):
+    def append_assistant_text(mut self, content: String):
         self.messages.append(SessionMessage("assistant", content))
 
-    fn append_assistant_tool_calls(mut self, tool_calls: List[OpenRouterToolCall]):
+    def append_assistant_tool_calls(mut self, tool_calls: List[OpenRouterToolCall]):
         self.messages.append(SessionMessage("assistant", "", "", tool_calls))
 
-    fn append_tool_result(mut self, tool_call_id: String, content: String):
+    def append_tool_result(mut self, tool_call_id: String, content: String):
         self.messages.append(SessionMessage("tool", content, tool_call_id))
 

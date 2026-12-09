@@ -1,22 +1,22 @@
 """Minimal bash tool."""
 
-from python import Python, PythonObject
+from std.python import Python, PythonObject
 
 comptime DEFAULT_MAX_BYTES = 50 * 1024
 comptime DEFAULT_MAX_LINES = 2000
 
 
 struct BashTool:
-    fn __init__(out self):
+    def __init__(out self):
         pass
 
-    fn name(self) -> String:
+    def name(self) -> String:
         return "bash"
 
-    fn description(self) -> String:
+    def description(self) -> String:
         return "Execute a shell command in the current working directory. Parameters: command, timeout (optional seconds). Output is truncated to 2000 lines or 50KB."
 
-    fn parameters_json_schema(self) -> String:
+    def parameters_json_schema(self) -> String:
         return (
             "{"
             + "\"type\":\"object\","
@@ -29,7 +29,7 @@ struct BashTool:
         )
 
 
-fn execute_bash(command: String, timeout: Int = 0) raises -> String:
+def execute_bash(command: String, timeout: Int = 0) raises -> String:
     var subprocess = Python.import_module("subprocess")
     try:
         var result: PythonObject
@@ -55,18 +55,18 @@ fn execute_bash(command: String, timeout: Int = 0) raises -> String:
         return "Error executing bash command: " + String(e)
 
 
-fn _truncate(s: String) -> String:
+def _truncate(s: String) -> String:
     var out = s
     var truncated = False
-    if len(out) > DEFAULT_MAX_BYTES:
-        out = String(out[:DEFAULT_MAX_BYTES])
+    if out.byte_length() > DEFAULT_MAX_BYTES:
+        out = String(out[byte=:DEFAULT_MAX_BYTES])
         truncated = True
     var lines = 0
-    for i in range(len(out)):
+    for i in range(out.byte_length()):
         if out.as_bytes()[i] == UInt8(ord("\n")):
             lines += 1
             if lines >= DEFAULT_MAX_LINES:
-                out = String(out[:i])
+                out = String(out[byte=:i])
                 truncated = True
                 break
     if truncated:

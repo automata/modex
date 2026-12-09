@@ -1,19 +1,19 @@
 """Minimal write tool."""
 
-from python import Python
+from std.python import Python
 
 
 struct WriteTool:
-    fn __init__(out self):
+    def __init__(out self):
         pass
 
-    fn name(self) -> String:
+    def name(self) -> String:
         return "write"
 
-    fn description(self) -> String:
+    def description(self) -> String:
         return "Write content to a file, creating parent directories if needed. Parameters: path, content. Overwrites existing files."
 
-    fn parameters_json_schema(self) -> String:
+    def parameters_json_schema(self) -> String:
         return (
             "{"
             + "\"type\":\"object\","
@@ -26,21 +26,25 @@ struct WriteTool:
         )
 
 
-fn execute_write(path: String, content: String) raises -> String:
+def execute_write(path: String, content: String) raises -> String:
     var py_os = Python.import_module("os")
     var py_builtins = Python.import_module("builtins")
 
     var clean_path = path
-    if len(clean_path) > 0 and clean_path.as_bytes()[0] == UInt8(ord("@")):
-        clean_path = String(clean_path[1:])
+    if clean_path.byte_length() > 0 and clean_path.as_bytes()[0] == UInt8(ord("@")):
+        clean_path = String(clean_path[byte=1:])
 
     var cwd = String(py_os.getcwd())
-    var abs_path = clean_path if py_os.path.isabs(clean_path) else String(py_os.path.join(cwd, clean_path))
+    var abs_path: String
+    if Bool(py=py_os.path.isabs(clean_path)):
+        abs_path = clean_path
+    else:
+        abs_path = String(py_os.path.join(cwd, clean_path))
     var parent = String(py_os.path.dirname(abs_path))
-    if len(parent) > 0:
+    if parent.byte_length() > 0:
         py_os.makedirs(parent, exist_ok=True)
 
     var f = py_builtins.open(abs_path, "w", encoding="utf-8")
     f.write(content)
     f.close()
-    return "Wrote " + String(len(content)) + " chars to " + clean_path
+    return "Wrote " + String(content.byte_length()) + " bytes to " + clean_path

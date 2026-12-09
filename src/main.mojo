@@ -1,13 +1,12 @@
-from collections import List
-from io.io import _fdopen
-from llm import OpenRouterChunk, OpenRouter, OpenRouterToolSpec, SessionHistory
-from os import getenv
-from style import ansi_cyan, ansi_dim, ansi_green, ansi_magenta, ansi_yellow, style
-from sys import stdin
+from std.collections import List
+from llm import OpenRouter, OpenRouterToolSpec, SessionHistory
+from std.os import getenv
+from std.python import Python
+from style import ansi_cyan, ansi_green, ansi_yellow, style
 from tools import builtin_tool_definitions, execute_builtin_tool
 
 
-fn system_prompt() -> String:
+def system_prompt() -> String:
     return (
         "You are modex, a minimal AI coding agent running in a local repository. "
         "Be concise, practical, and action-oriented. "
@@ -20,57 +19,39 @@ fn system_prompt() -> String:
     )
 
 
-fn on_chunk(chunk: OpenRouterChunk):
-    if len(chunk.delta) > 0:
-        print(chunk.delta, end="")
-        return
-
-    if chunk.has_tool_call():
-        if len(chunk.tool_call_name) > 0:
-            print(
-                "\n" + style("[tool]", ansi_yellow(), bold=True) + " " + style(chunk.tool_call_name, ansi_magenta(), bold=True),
-                end="",
-            )
-            if len(chunk.tool_call_arguments) > 0:
-                print(" " + style(chunk.tool_call_arguments, dim=True), end="")
-        elif len(chunk.tool_call_arguments) > 0:
-            print(style(chunk.tool_call_arguments, dim=True), end="")
-        return
-
-    if chunk.finish_reason == "tool_calls":
-        print()
-
-
-fn _print_banner(model: String):
+def _print_banner(model: String):
     print(style("modex 🔥", ansi_green(), bold=True), end="\n\n")
     print(style("Model:", ansi_cyan(), bold=True), model)
     print(style("Tools:", ansi_cyan(), bold=True), "read, write, edit, bash")
     print(style("Commands:", ansi_cyan(), bold=True), "/exit, /quit")
 
 
-fn _read_prompt() raises -> String:
-    return _fdopen["r"](stdin).readline()
+def _read_prompt() raises -> String:
+    var sys = Python.import_module("sys")
+    var line = String(sys.stdin.readline())
+    if line.byte_length() == 0:
+        raise Error("stdin closed")
+    return String(line.rstrip("\n"))
 
 
-fn _default_tool_schemas() -> List[OpenRouterToolSpec]:
+def _default_tool_schemas() -> List[OpenRouterToolSpec]:
     var specs = List[OpenRouterToolSpec]()
     for tool in builtin_tool_definitions():
         specs.append(OpenRouterToolSpec(tool.name, tool.description, tool.parameters_json_schema))
     return specs^
 
 
-fn _execute_tool_call(name: String, arguments: String) -> String:
+def _execute_tool_call(name: String, arguments: String) -> String:
     try:
         return execute_builtin_tool(name, arguments)
     except e:
         return "Error executing tool '" + name + "': " + String(e)
 
 
-fn _run_turn_loop(
+def _run_turn_loop(
     client: OpenRouter,
     model: String,
     prompt: String,
-    on_chunk: fn(OpenRouterChunk) -> NoneType,
     max_turns: Int = 6,
 ) raises -> String:
     var history = SessionHistory()
@@ -80,7 +61,7 @@ fn _run_turn_loop(
     var tools = _default_tool_schemas()
 
     for _turn in range(max_turns):
-        var message = client.create(model, history, on_chunk, tools)
+        var message = client.create(model, history, tools)
 
         if len(message.tool_calls) == 0:
             history.append_message(message)
@@ -95,14 +76,19 @@ fn _run_turn_loop(
     raise Error("tool loop exceeded max_turns without a final response")
 
 
-fn main() raises:
+def main() raises:
     var model = getenv("OPENROUTER_MODEL")
-    if len(model) == 0:
+    if model.byte_length() == 0:
         model = "openai/gpt-4o-mini"
 
     _print_banner(model)
 
-    var client = OpenRouter.from_env()
+    var client: OpenRouter
+    try:
+        client = OpenRouter.from_env()
+    except e:
+        print(style("OPENROUTER_API_KEY is not set. Set it before chatting.", ansi_yellow(), bold=True))
+        return
 
     while True:
         print(style("\n\n> ", ansi_green(), bold=True), end="")
@@ -115,11 +101,11 @@ fn main() raises:
             print(style("bye", dim=True))
             break
 
-        if len(prompt) == 0:
+        if prompt.byte_length() == 0:
             continue
         if prompt == "/exit" or prompt == "/quit":
             print(style("bye", dim=True))
             break
 
         print()
-        _ = _run_turn_loop(client, model, prompt, on_chunk)
+        _ = _run_turn_loop(client, model, prompt)

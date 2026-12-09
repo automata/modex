@@ -138,7 +138,7 @@ modex/
 │   ├── llm/                  # LLM provider clients + shared history/types
 │   │   ├── __init__.mojo
 │   │   ├── history.mojo      # SessionHistory / SessionMessage
-│   │   ├── openrouter.mojo   # OpenRouter streaming + structured assistant/tool-call messages
+│   │   ├── openrouter.mojo   # OpenRouter streaming client + structured assistant/tool-call messages
 │   │   └── types.mojo        # Shared provider structs
 │   ├── style/                # Minimal ANSI styling helpers for CLI output
 │   └── tools/                # Built-in tool definitions + execution

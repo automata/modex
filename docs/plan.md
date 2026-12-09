@@ -50,14 +50,14 @@ Pi's architecture breaks into these layers. modex mirrors them:
 - [x] **JSON parsing** — Native Mojo JSON package implemented in `libs/json/`
   - [x] Native parser for objects, arrays, strings, numbers, bool, null
   - [x] Native serializer/builders for provider payload generation
-  - [x] OpenRouter client and built-in tool dispatcher no longer rely on Python `json`
+  - [x] Native parser/serializer exists; current app compatibility paths may still use Python `json`
   - [ ] Unicode handling is still minimal (`\uXXXX` outside ASCII is not fully supported yet)
 - [x] **OpenRouter API client** — Implemented in `libs/llm/openrouter.mojo`
   - [x] OpenAI-compatible Chat Completions API via OpenRouter
-  - [x] Streaming responses over SSE
+  - [x] Streaming responses over SSE in the current app client path
   - [x] Text delta parsing
   - [x] Tool-call delta parsing
-  - [x] Callback streaming
+  - [ ] Callback streaming API is not currently exposed by the app client path
 - [x] **API key management** — Reads from env vars (`OPENROUTER_API_KEY`)
 - [ ] **Model definitions** — Minimal model handling exists (pass model ID string), but no full model registry/metadata structs yet
 - [x] **SSE parser** — Implemented in `libs/sse/`
@@ -68,7 +68,7 @@ Pi's architecture breaks into these layers. modex mirrors them:
 
 ### Deliverable
 
-A CLI/experiment can send a prompt through OpenRouter and stream the response to stdout. This is working today (`experiments/openrouter_stream.mojo`, `experiments/openrouter_stream_callback.mojo`).
+The current app client path streams OpenRouter SSE responses using Python `requests` compatibility code on the latest Mojo nightly; native transport/SSE experiments remain in the repo.
 
 ---
 
@@ -93,8 +93,8 @@ A CLI/experiment can send a prompt through OpenRouter and stream the response to
   ```
 
 - [x] **Provider-side tool definitions** — `OpenRouterToolSpec` implemented and sent in provider payloads
-- [x] **Provider-side tool-call parsing** — Streamed tool call deltas are parsed from OpenRouter SSE frames
-- [x] **Tool-call assembly** — streamed partial tool-call deltas are internally reconstructed into structured assistant messages with `tool_calls`
+- [x] **Provider-side tool-call parsing** — tool calls are parsed from OpenRouter responses
+- [x] **Tool-call assembly** — tool calls are reconstructed into structured assistant messages with `tool_calls`
 - [x] **Tool: `read`** — Implemented in `libs/tools/read.mojo`
   - [x] Path resolution relative to cwd
   - [x] Line offset/limit support
@@ -113,7 +113,7 @@ A CLI/experiment can send a prompt through OpenRouter and stream the response to
 
 ### Deliverable
 
-A CLI/experiment where you can ask the LLM to read files, write code, run commands, and complete a multi-turn tool loop. Current state: this works, with provider streaming/tool-call support in `libs/llm/openrouter.mojo` and app-owned tool orchestration in `src/main.mojo`, but still needs safety controls and a cleaner provider-agnostic agent abstraction.
+A CLI/experiment where you can ask the LLM to read files, write code, run commands, and complete a multi-turn tool loop. Current state: this works with app-owned tool orchestration in `src/main.mojo`; it still needs safety controls plus a cleaner provider-agnostic agent abstraction.
 
 ---
 
@@ -344,7 +344,7 @@ LLM APIs stream via Server-Sent Events.
 - [x] Chunked HTTP response reading (incremental)
 - [x] Line-by-line event parsing (`libs/sse/`)
 - [x] Buffered SSE collection (`HttpClient.get_sse()` / `post_sse()`)
-- [x] Callback streaming in `OpenRouter`
+- [x] SSE streaming in the current app `OpenRouter` client path
 - [ ] Token-by-token display in a TUI
 
 ### 5. TLS/HTTPS

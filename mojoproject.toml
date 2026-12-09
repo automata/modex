@@ -2,7 +2,7 @@
 authors = ["Vilson Vieira <vilson@void.cc>"]
 channels = ["conda-forge", "https://conda.modular.com/max-nightly/"]
 name = "modex"
-platforms = ["linux-64"]
+platforms = ["linux-64", "osx-arm64"]
 version = "0.1.0"
 
 [tasks]

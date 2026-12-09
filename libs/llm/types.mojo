@@ -8,12 +8,12 @@ struct OpenRouterToolSpec(Copyable):
     var description: String
     var parameters_json_schema: String
 
-    fn __init__(out self):
+    def __init__(out self):
         self.name = ""
         self.description = ""
         self.parameters_json_schema = "{}"
 
-    fn __init__(
+    def __init__(
         out self,
         name: String,
         description: String,
@@ -32,13 +32,13 @@ struct OpenRouterToolCall(Copyable):
     var function_name: String
     var arguments: String
 
-    fn __init__(out self):
+    def __init__(out self):
         self.index = -1
         self.id = ""
         self.function_name = ""
         self.arguments = ""
 
-    fn __init__(
+    def __init__(
         out self,
         index: Int,
         id: String = "",
@@ -62,7 +62,7 @@ struct OpenRouterChunk(Copyable):
     var tool_call_name: String
     var tool_call_arguments: String
 
-    fn __init__(out self):
+    def __init__(out self):
         self.delta = ""
         self.finish_reason = ""
         self.raw_json = ""
@@ -71,7 +71,7 @@ struct OpenRouterChunk(Copyable):
         self.tool_call_name = ""
         self.tool_call_arguments = ""
 
-    fn __init__(
+    def __init__(
         out self,
         delta: String,
         finish_reason: String = "",
@@ -89,5 +89,5 @@ struct OpenRouterChunk(Copyable):
         self.tool_call_name = tool_call_name
         self.tool_call_arguments = tool_call_arguments
 
-    fn has_tool_call(self) -> Bool:
+    def has_tool_call(self) -> Bool:
         return self.tool_call_index >= 0

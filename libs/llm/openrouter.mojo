@@ -1,526 +1,122 @@
 """OpenRouter streaming client.
 
-Uses the native `http_client` + `sse` + `json` stack for HTTPS, SSE, and JSON.
-
-Environment:
-    OPENROUTER_API_KEY
-
-Example:
-    from llm import OpenRouter, SessionHistory
-
-    fn on_chunk(chunk):
-        print(chunk.delta, end="")
-
-    fn main() raises:
-        var client = OpenRouter.from_env()
-        var history = SessionHistory()
-        history.append_user("Say hello")
-        var message = client.create("openai/gpt-4o-mini", history, on_chunk)
-        if len(message.tool_calls) == 0:
-            print("\nfinal:", message.content)
+Uses Python `requests` for HTTP compatibility with the installed Mojo nightly,
+while preserving streamed response/tool-call handling for the app-level loop.
 """
 
-from collections import List
-from os import getenv
-
-from http_client import HttpHeader
-from http_client.client import ChunkedStreamDecoder
-from http_client.net import TcpSocket, resolve_host
-from http_client.response import HttpResponse, get_header_ci, parse_response_head
-from http_client.tls import TlsSocket
-from json import JsonArrayBuilder, JsonObjectBuilder, parse_json
-from sse import SseEvent, SseParser
+from std.collections import List
+from std.os import getenv
+from std.python import Python
 
 from .history import SessionHistory, SessionMessage
 from .types import OpenRouterChunk, OpenRouterToolCall, OpenRouterToolSpec
 
 
-fn _parse_url(
-    url: String,
-    mut scheme: String,
-    mut host: String,
-    mut port: String,
-    mut path: String,
-) raises:
-    var rest: String
-    if url.startswith("http://"):
-        scheme = "http"
-        rest = String(url[7:])
-    elif url.startswith("https://"):
-        scheme = "https"
-        rest = String(url[8:])
+def _json_quote(s: String) -> String:
+    var out = "\""
+    var bytes = s.as_bytes()
+    for i in range(s.byte_length()):
+        var b = bytes[i]
+        if b == UInt8(ord("\"")):
+            out += "\\\""
+        elif b == UInt8(ord("\\")):
+            out += "\\\\"
+        elif b == UInt8(ord("\n")):
+            out += "\\n"
+        elif b == UInt8(ord("\r")):
+            out += "\\r"
+        elif b == UInt8(ord("\t")):
+            out += "\\t"
+        else:
+            out += chr(Int(b))
+    out += "\""
+    return out
+
+
+def _tool_call_to_json(call: OpenRouterToolCall) -> String:
+    return (
+        "{\"id\":" + _json_quote(call.id)
+        + ",\"type\":\"function\",\"function\":{\"name\":" + _json_quote(call.function_name)
+        + ",\"arguments\":" + _json_quote(call.arguments)
+        + "}}"
+    )
+
+
+def _message_to_json(msg: SessionMessage) -> String:
+    var out = "{\"role\":" + _json_quote(msg.role)
+    if msg.role == "assistant":
+        out += ",\"content\":" + _json_quote(msg.content)
+        if len(msg.tool_calls) > 0:
+            out += ",\"tool_calls\":["
+            for i in range(len(msg.tool_calls)):
+                if i > 0:
+                    out += ","
+                out += _tool_call_to_json(msg.tool_calls[i])
+            out += "]"
+    elif msg.role == "tool":
+        out += ",\"tool_call_id\":" + _json_quote(msg.tool_call_id)
+        out += ",\"content\":" + _json_quote(msg.content)
     else:
-        raise Error("URL must start with http:// or https://")
-
-    var slash_pos = rest.find("/")
-    var host_port: String
-    if slash_pos >= 0:
-        host_port = String(rest[:slash_pos])
-        path = String(rest[slash_pos:])
-    else:
-        host_port = rest
-        path = "/"
-
-    var colon_pos = host_port.find(":")
-    if colon_pos >= 0:
-        host = String(host_port[:colon_pos])
-        port = String(host_port[colon_pos + 1 :])
-    else:
-        host = host_port
-        port = "443" if scheme == "https" else "80"
+        out += ",\"content\":" + _json_quote(msg.content)
+    out += "}"
+    return out
 
 
-fn _contains_ascii_ci(haystack: String, needle: String) -> Bool:
-    if len(needle) == 0:
-        return True
-    if len(haystack) < len(needle):
-        return False
-    var hb = haystack.as_bytes()
-    var nb = needle.as_bytes()
-    for start in range(len(haystack) - len(needle) + 1):
-        var ok = True
-        for i in range(len(needle)):
-            var a = hb[start + i]
-            var b = nb[i]
-            if a >= UInt8(ord("A")) and a <= UInt8(ord("Z")):
-                a += UInt8(32)
-            if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-                b += UInt8(32)
-            if a != b:
-                ok = False
-                break
-        if ok:
-            return True
-    return False
+def _history_to_messages_json(history: SessionHistory) -> String:
+    var out = "["
+    for i in range(len(history.messages)):
+        if i > 0:
+            out += ","
+        out += _message_to_json(history.messages[i])
+    out += "]"
+    return out
 
 
-struct OpenRouter:
-    """Minimal OpenRouter client using OpenAI-compatible chat completions."""
-
-    var api_key: String
-    var base_url: String
-    var referer: String
-    var title: String
-
-    fn __init__(
-        out self,
-        api_key: String,
-        base_url: String = "https://openrouter.ai/api/v1",
-        referer: String = "https://github.com/automata/modex",
-        title: String = "modex",
-    ):
-        self.api_key = api_key
-        self.base_url = base_url
-        self.referer = referer
-        self.title = title
-
-    @staticmethod
-    fn from_env() raises -> Self:
-        """Create a client from OPENROUTER_API_KEY."""
-        var key = getenv("OPENROUTER_API_KEY")
-        if len(key) == 0:
-            raise Error("OPENROUTER_API_KEY is not set")
-        return Self(key)
-
-    fn create(
-        self,
-        model: String,
-        history: SessionHistory,
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-        tools: List[OpenRouterToolSpec] = List[OpenRouterToolSpec](),
-    ) raises -> SessionMessage:
-        """Create one streamed assistant turn from existing session history.
-
-        The caller owns tool definitions, tool execution, and any multi-turn
-        orchestration. This method sends the current history and optional tool
-        schemas to OpenRouter, streams chunks via `on_chunk`, and returns a
-        structured assistant message with either `content` or `tool_calls`.
-        """
-        var payload = self._build_payload_from_history(model, history, tools)
-        var chunks = self._stream_payload_collect(payload, on_chunk)
-        return _assistant_message_from_chunks(chunks)
-
-    fn stream_messages(
-        self,
-        model: String,
-        user_messages: List[String],
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-        tools: List[OpenRouterToolSpec] = List[OpenRouterToolSpec](),
-        system_prompt: String = "",
-    ) raises:
-        """Stream messages and invoke the callback for each parsed chunk."""
-        var payload = self._build_payload(model, user_messages, system_prompt, tools)
-        self._stream_payload(payload, on_chunk)
-
-    fn _consume_stream_tls(
-        self,
-        sock: TlsSocket,
-        response_head: HttpResponse,
-        initial_body: String,
-        mut parser: SseParser,
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-    ) raises:
-        var te = get_header_ci(response_head, "Transfer-Encoding")
-        if _contains_ascii_ci(te, "chunked"):
-            var decoder = ChunkedStreamDecoder()
-            self._emit_from_sse_data(parser.feed(decoder.feed(initial_body)), on_chunk)
-            while not decoder.done:
-                var chunk = sock.recv(4096)
-                if len(chunk) == 0:
-                    break
-                self._emit_from_sse_data(parser.feed(decoder.feed(chunk)), on_chunk)
-        else:
-            self._emit_from_sse_data(parser.feed(initial_body), on_chunk)
-            while True:
-                var chunk = sock.recv(4096)
-                if len(chunk) == 0:
-                    break
-                self._emit_from_sse_data(parser.feed(chunk), on_chunk)
-        self._emit_from_sse_data(parser.finish(), on_chunk)
-
-    fn _consume_stream_tcp(
-        self,
-        sock: TcpSocket,
-        response_head: HttpResponse,
-        initial_body: String,
-        mut parser: SseParser,
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-    ) raises:
-        var te = get_header_ci(response_head, "Transfer-Encoding")
-        if _contains_ascii_ci(te, "chunked"):
-            var decoder = ChunkedStreamDecoder()
-            self._emit_from_sse_data(parser.feed(decoder.feed(initial_body)), on_chunk)
-            while not decoder.done:
-                var chunk = sock.recv(4096)
-                if len(chunk) == 0:
-                    break
-                self._emit_from_sse_data(parser.feed(decoder.feed(chunk)), on_chunk)
-        else:
-            self._emit_from_sse_data(parser.feed(initial_body), on_chunk)
-            while True:
-                var chunk = sock.recv(4096)
-                if len(chunk) == 0:
-                    break
-                self._emit_from_sse_data(parser.feed(chunk), on_chunk)
-        self._emit_from_sse_data(parser.finish(), on_chunk)
-
-    fn _build_headers(self) -> List[HttpHeader]:
-        var headers = List[HttpHeader]()
-        headers.append(HttpHeader("Authorization", "Bearer " + self.api_key))
-        headers.append(HttpHeader("Accept", "text/event-stream"))
-        headers.append(HttpHeader("HTTP-Referer", self.referer))
-        headers.append(HttpHeader("X-Title", self.title))
-        return headers^
-
-    fn _build_request(
-        self,
-        host: String,
-        path: String,
-        body: String,
-        headers: List[HttpHeader],
-    ) -> String:
-        var req = "POST " + path + " HTTP/1.1\r\n"
-        req += "Host: " + host + "\r\n"
-        req += "Connection: close\r\n"
-        req += "User-Agent: modex/0.1 (Mojo)\r\n"
-        for header in headers:
-            req += header.name + ": " + header.value + "\r\n"
-        req += "Content-Type: application/json\r\n"
-        req += "Content-Length: " + String(len(body)) + "\r\n"
-        req += "\r\n"
-        req += body
-        return req
-
-    fn _read_headers_tcp(self, sock: TcpSocket) raises -> List[String]:
-        var buffer = String()
-        while True:
-            var chunk = sock.recv(4096)
-            if len(chunk) == 0:
-                raise Error("Connection closed before HTTP headers were received")
-            buffer += chunk
-            var sep = buffer.find("\r\n\r\n")
-            if sep >= 0:
-                var result = List[String]()
-                result.append(String(buffer[:sep]))
-                result.append(String(buffer[sep + 4 :]))
-                return result^
-
-    fn _read_headers_tls(self, sock: TlsSocket) raises -> List[String]:
-        var buffer = String()
-        while True:
-            var chunk = sock.recv(4096)
-            if len(chunk) == 0:
-                raise Error("Connection closed before HTTP headers were received")
-            buffer += chunk
-            var sep = buffer.find("\r\n\r\n")
-            if sep >= 0:
-                var result = List[String]()
-                result.append(String(buffer[:sep]))
-                result.append(String(buffer[sep + 4 :]))
-                return result^
-
-    fn _build_payload(
-        self,
-        model: String,
-        user_messages: List[String],
-        system_prompt: String,
-        tools: List[OpenRouterToolSpec],
-    ) raises -> String:
-        var history = SessionHistory()
-        if len(system_prompt) > 0:
-            history.append_system(system_prompt)
-        for message in user_messages:
-            history.append_user(message)
-        return self._build_payload_from_history(model, history, tools)
-
-    fn _build_payload_from_history(
-        self,
-        model: String,
-        history: SessionHistory,
-        tools: List[OpenRouterToolSpec],
-    ) raises -> String:
-        var payload = JsonObjectBuilder()
-        payload.add_string("model", model)
-        payload.add_raw("messages", _history_to_messages_json(history))
-        payload.add_bool("stream", True)
-        if len(tools) > 0:
-            payload.add_raw("tools", _tools_to_json(tools))
-        return payload.finish()
-
-    fn _stream_payload(
-        self,
-        payload: String,
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-    ) raises:
-        var headers = self._build_headers()
-        var url = self.base_url + "/chat/completions"
-
-        var scheme = String()
-        var host = String()
-        var port = String()
-        var path = String()
-        _parse_url(url, scheme, host, port, path)
-
-        var addr = resolve_host(host, port)
-        var req = self._build_request(host, path, payload, headers)
-        var parser = SseParser()
-
-        if scheme == "https":
-            var sock = TlsSocket()
-            sock.connect(host, addr)
-            _ = sock.send_all(req)
-            var headers_and_rest = self._read_headers_tls(sock)
-            var response_head = parse_response_head(headers_and_rest[0])
-            if response_head.status_code < 200 or response_head.status_code >= 300:
-                sock.close()
-                raise Error("OpenRouter returned HTTP " + String(response_head.status_code))
-            self._consume_stream_tls(sock, response_head, headers_and_rest[1], parser, on_chunk)
-            sock.close()
-        else:
-            var sock = TcpSocket()
-            sock.connect(addr)
-            _ = sock.send_all(req)
-            var headers_and_rest = self._read_headers_tcp(sock)
-            var response_head = parse_response_head(headers_and_rest[0])
-            if response_head.status_code < 200 or response_head.status_code >= 300:
-                sock.close()
-                raise Error("OpenRouter returned HTTP " + String(response_head.status_code))
-            self._consume_stream_tcp(sock, response_head, headers_and_rest[1], parser, on_chunk)
-            sock.close()
-
-    fn _stream_payload_collect(
-        self,
-        payload: String,
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-    ) raises -> List[OpenRouterChunk]:
-        var headers = self._build_headers()
-        var url = self.base_url + "/chat/completions"
-
-        var scheme = String()
-        var host = String()
-        var port = String()
-        var path = String()
-        _parse_url(url, scheme, host, port, path)
-
-        var addr = resolve_host(host, port)
-        var req = self._build_request(host, path, payload, headers)
-        var parser = SseParser()
-        var collected = List[OpenRouterChunk]()
-
-        if scheme == "https":
-            var sock = TlsSocket()
-            sock.connect(host, addr)
-            _ = sock.send_all(req)
-            var headers_and_rest = self._read_headers_tls(sock)
-            var response_head = parse_response_head(headers_and_rest[0])
-            if response_head.status_code < 200 or response_head.status_code >= 300:
-                sock.close()
-                raise Error("OpenRouter returned HTTP " + String(response_head.status_code))
-            self._consume_stream_tls_collect(sock, response_head, headers_and_rest[1], parser, on_chunk, collected)
-            sock.close()
-        else:
-            var sock = TcpSocket()
-            sock.connect(addr)
-            _ = sock.send_all(req)
-            var headers_and_rest = self._read_headers_tcp(sock)
-            var response_head = parse_response_head(headers_and_rest[0])
-            if response_head.status_code < 200 or response_head.status_code >= 300:
-                sock.close()
-                raise Error("OpenRouter returned HTTP " + String(response_head.status_code))
-            self._consume_stream_tcp_collect(sock, response_head, headers_and_rest[1], parser, on_chunk, collected)
-            sock.close()
-
-        return collected^
-
-    fn _consume_stream_tls_collect(
-        self,
-        sock: TlsSocket,
-        response_head: HttpResponse,
-        initial_body: String,
-        mut parser: SseParser,
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-        mut collected: List[OpenRouterChunk],
-    ) raises:
-        var te = get_header_ci(response_head, "Transfer-Encoding")
-        if _contains_ascii_ci(te, "chunked"):
-            var decoder = ChunkedStreamDecoder()
-            self._emit_and_collect_from_sse_data(parser.feed(decoder.feed(initial_body)), on_chunk, collected)
-            while not decoder.done:
-                var chunk = sock.recv(4096)
-                if len(chunk) == 0:
-                    break
-                self._emit_and_collect_from_sse_data(parser.feed(decoder.feed(chunk)), on_chunk, collected)
-        else:
-            self._emit_and_collect_from_sse_data(parser.feed(initial_body), on_chunk, collected)
-            while True:
-                var chunk = sock.recv(4096)
-                if len(chunk) == 0:
-                    break
-                self._emit_and_collect_from_sse_data(parser.feed(chunk), on_chunk, collected)
-        self._emit_and_collect_from_sse_data(parser.finish(), on_chunk, collected)
-
-    fn _consume_stream_tcp_collect(
-        self,
-        sock: TcpSocket,
-        response_head: HttpResponse,
-        initial_body: String,
-        mut parser: SseParser,
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-        mut collected: List[OpenRouterChunk],
-    ) raises:
-        var te = get_header_ci(response_head, "Transfer-Encoding")
-        if _contains_ascii_ci(te, "chunked"):
-            var decoder = ChunkedStreamDecoder()
-            self._emit_and_collect_from_sse_data(parser.feed(decoder.feed(initial_body)), on_chunk, collected)
-            while not decoder.done:
-                var chunk = sock.recv(4096)
-                if len(chunk) == 0:
-                    break
-                self._emit_and_collect_from_sse_data(parser.feed(decoder.feed(chunk)), on_chunk, collected)
-        else:
-            self._emit_and_collect_from_sse_data(parser.feed(initial_body), on_chunk, collected)
-            while True:
-                var chunk = sock.recv(4096)
-                if len(chunk) == 0:
-                    break
-                self._emit_and_collect_from_sse_data(parser.feed(chunk), on_chunk, collected)
-        self._emit_and_collect_from_sse_data(parser.finish(), on_chunk, collected)
-
-    fn _emit_from_sse_data(
-        self,
-        events: List[SseEvent],
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-    ) raises:
-        for event in events:
-            var parsed = self._parse_event_chunks(event)
-            for chunk in parsed:
-                on_chunk(chunk)
-
-    fn _emit_and_collect_from_sse_data(
-        self,
-        events: List[SseEvent],
-        on_chunk: fn(OpenRouterChunk) -> NoneType,
-        mut collected: List[OpenRouterChunk],
-    ) raises:
-        for event in events:
-            var parsed = self._parse_event_chunks(event)
-            for chunk in parsed:
-                on_chunk(chunk)
-                collected.append(chunk.copy())
-
-    fn _parse_event_chunks(self, event: SseEvent) raises -> List[OpenRouterChunk]:
-        """Parse one SSE event into one or more chunks.
-
-        A single SSE frame may contain:
-        - a text delta
-        - one or more tool_call deltas
-        - a finish reason
-        """
-        var out = List[OpenRouterChunk]()
-        if len(event.data) == 0 or event.data == "[DONE]":
-            return out^
-
-        try:
-            var obj = parse_json(event.data)
-            var choices = obj.get("choices")
-            if choices.is_missing() or choices.len() == 0:
-                return out^
-
-            var choice0 = choices.item(0)
-            var delta_obj = choice0.get("delta")
-
-            var text_delta = String()
-            var content = delta_obj.get("content")
-            if not content.is_missing() and content.kind() == "string":
-                text_delta = content.as_string()
-
-            var finish_reason = String()
-            var finish = choice0.get("finish_reason")
-            if not finish.is_missing() and not finish.is_null() and finish.kind() == "string":
-                finish_reason = finish.as_string()
-
-            if len(text_delta) > 0 or len(finish_reason) > 0:
-                out.append(OpenRouterChunk(text_delta, finish_reason, event.data))
-
-            var tool_calls = delta_obj.get("tool_calls")
-            if not tool_calls.is_missing() and tool_calls.kind() == "array":
-                for i in range(tool_calls.len()):
-                    var tool_call = tool_calls.item(i)
-                    var index = 0
-                    var index_val = tool_call.get("index")
-                    if not index_val.is_missing():
-                        index = index_val.as_int()
-                    var id = String()
-                    var id_val = tool_call.get("id")
-                    if not id_val.is_missing() and id_val.kind() == "string":
-                        id = id_val.as_string()
-                    var function_obj = tool_call.get("function")
-                    var function_name = String()
-                    var fn_name_val = function_obj.get("name")
-                    if not fn_name_val.is_missing() and fn_name_val.kind() == "string":
-                        function_name = fn_name_val.as_string()
-                    var arguments = String()
-                    var args_val = function_obj.get("arguments")
-                    if not args_val.is_missing() and args_val.kind() == "string":
-                        arguments = args_val.as_string()
-                    out.append(
-                        OpenRouterChunk(
-                            "",
-                            finish_reason,
-                            event.data,
-                            index,
-                            id,
-                            function_name,
-                            arguments,
-                        )
-                    )
-        except:
-            pass
-
-        return out^
+def _tools_to_json(tools: List[OpenRouterToolSpec]) -> String:
+    var out = "["
+    for i in range(len(tools)):
+        if i > 0:
+            out += ","
+        var tool = tools[i].copy()
+        out += (
+            "{\"type\":\"function\",\"function\":{\"name\":" + _json_quote(tool.name)
+            + ",\"description\":" + _json_quote(tool.description)
+            + ",\"parameters\":" + tool.parameters_json_schema
+            + "}}"
+        )
+    out += "]"
+    return out
 
 
-fn _assemble_tool_calls(chunks: List[OpenRouterChunk]) -> List[OpenRouterToolCall]:
+def _build_payload_json(model: String, history: SessionHistory, tools: List[OpenRouterToolSpec]) -> String:
+    var out = "{\"model\":" + _json_quote(model)
+    out += ",\"messages\":" + _history_to_messages_json(history)
+    out += ",\"stream\":true"
+    if len(tools) > 0:
+        out += ",\"tools\":" + _tools_to_json(tools)
+    out += "}"
+    return out
+
+
+def _print_stream_chunk(chunk: OpenRouterChunk):
+    if chunk.delta.byte_length() > 0:
+        print(chunk.delta, end="")
+        return
+
+    if chunk.has_tool_call():
+        if chunk.tool_call_name.byte_length() > 0:
+            print("\n[tool] " + chunk.tool_call_name, end="")
+            if chunk.tool_call_arguments.byte_length() > 0:
+                print(" " + chunk.tool_call_arguments, end="")
+        elif chunk.tool_call_arguments.byte_length() > 0:
+            print(chunk.tool_call_arguments, end="")
+        return
+
+    if chunk.finish_reason == "tool_calls":
+        print()
+
+
+def _assemble_tool_calls(chunks: List[OpenRouterChunk]) -> List[OpenRouterToolCall]:
     var calls = List[OpenRouterToolCall]()
 
     for chunk in chunks:
@@ -531,9 +127,9 @@ fn _assemble_tool_calls(chunks: List[OpenRouterChunk]) -> List[OpenRouterToolCal
         for i in range(len(calls)):
             if calls[i].index == chunk.tool_call_index:
                 found = True
-                if len(chunk.tool_call_id) > 0:
+                if chunk.tool_call_id.byte_length() > 0:
                     calls[i].id = chunk.tool_call_id
-                if len(chunk.tool_call_name) > 0:
+                if chunk.tool_call_name.byte_length() > 0:
                     calls[i].function_name = chunk.tool_call_name
                 calls[i].arguments += chunk.tool_call_arguments
                 break
@@ -551,10 +147,10 @@ fn _assemble_tool_calls(chunks: List[OpenRouterChunk]) -> List[OpenRouterToolCal
     return calls^
 
 
-fn _assistant_message_from_chunks(chunks: List[OpenRouterChunk]) -> SessionMessage:
+def _assistant_message_from_chunks(chunks: List[OpenRouterChunk]) -> SessionMessage:
     var content = String()
     for chunk in chunks:
-        if len(chunk.delta) > 0:
+        if chunk.delta.byte_length() > 0:
             content += chunk.delta
 
     var tool_calls = _assemble_tool_calls(chunks)
@@ -563,53 +159,120 @@ fn _assistant_message_from_chunks(chunks: List[OpenRouterChunk]) -> SessionMessa
     return SessionMessage("assistant", content)
 
 
-fn _tool_call_to_json(call: OpenRouterToolCall) -> String:
-    var function_obj = JsonObjectBuilder()
-    function_obj.add_string("name", call.function_name)
-    function_obj.add_string("arguments", call.arguments)
+struct OpenRouter:
+    """Minimal OpenRouter client using OpenAI-compatible chat completions."""
 
-    var tool_call_obj = JsonObjectBuilder()
-    tool_call_obj.add_string("id", call.id)
-    tool_call_obj.add_string("type", "function")
-    tool_call_obj.add_raw("function", function_obj.finish())
-    return tool_call_obj.finish()
+    var api_key: String
+    var base_url: String
+    var referer: String
+    var title: String
 
+    def __init__(
+        out self,
+        api_key: String,
+        base_url: String = "https://openrouter.ai/api/v1",
+        referer: String = "https://github.com/automata/modex",
+        title: String = "modex",
+    ):
+        self.api_key = api_key
+        self.base_url = base_url
+        self.referer = referer
+        self.title = title
 
-fn _message_to_json(msg: SessionMessage) -> String:
-    var obj = JsonObjectBuilder()
-    obj.add_string("role", msg.role)
-    if msg.role == "assistant":
-        obj.add_string("content", msg.content)
-        if len(msg.tool_calls) > 0:
-            var arr = JsonArrayBuilder()
-            for call in msg.tool_calls:
-                arr.add_raw(_tool_call_to_json(call))
-            obj.add_raw("tool_calls", arr.finish())
-    elif msg.role == "tool":
-        obj.add_string("tool_call_id", msg.tool_call_id)
-        obj.add_string("content", msg.content)
-    else:
-        obj.add_string("content", msg.content)
-    return obj.finish()
+    @staticmethod
+    def from_env() raises -> Self:
+        var key = getenv("OPENROUTER_API_KEY")
+        if key.byte_length() == 0:
+            raise Error("OPENROUTER_API_KEY is not set")
+        return Self(key)
 
+    def create(
+        self,
+        model: String,
+        history: SessionHistory,
+        tools: List[OpenRouterToolSpec] = List[OpenRouterToolSpec](),
+    ) raises -> SessionMessage:
+        """Create one streamed assistant turn from existing session history."""
+        var requests = Python.import_module("requests")
+        var json = Python.import_module("json")
+        var builtins = Python.import_module("builtins")
+        var none_to_empty_string = Python.evaluate("lambda x: '' if x is None else x")
+        var none_to_empty_list = Python.evaluate("lambda x: [] if x is None else x")
+        var none_to_empty_dict = Python.evaluate("lambda x: {} if x is None else x")
 
-fn _history_to_messages_json(history: SessionHistory) -> String:
-    var arr = JsonArrayBuilder()
-    for msg in history.messages:
-        arr.add_raw(_message_to_json(msg))
-    return arr.finish()
+        var url = self.base_url + "/chat/completions"
+        var payload_json = _build_payload_json(model, history, tools)
+        var headers_json = (
+            "{\"Authorization\":\"Bearer " + self.api_key
+            + "\",\"Content-Type\":\"application/json\",\"Accept\":\"text/event-stream\",\"HTTP-Referer\":" + _json_quote(self.referer)
+            + ",\"X-Title\":" + _json_quote(self.title)
+            + "}"
+        )
+        var headers = json.loads(headers_json)
+        var response = requests.post(url, headers=headers, data=payload_json, stream=True)
+        if Int(py=response.status_code) < 200 or Int(py=response.status_code) >= 300:
+            raise Error("OpenRouter returned HTTP " + String(response.status_code) + ": " + String(response.text))
 
+        var chunks = List[OpenRouterChunk]()
+        for line_obj in response.iter_lines(decode_unicode=True):
+            var line = String(line_obj)
+            if line.byte_length() == 0:
+                continue
+            if not line.startswith("data:"):
+                continue
 
-fn _tools_to_json(tools: List[OpenRouterToolSpec]) -> String:
-    var arr = JsonArrayBuilder()
-    for tool in tools:
-        var function_obj = JsonObjectBuilder()
-        function_obj.add_string("name", tool.name)
-        function_obj.add_string("description", tool.description)
-        function_obj.add_raw("parameters", tool.parameters_json_schema)
+            var data = String(String(line[byte=5:]).strip())
+            if data.byte_length() == 0 or data == "[DONE]":
+                continue
 
-        var tool_obj = JsonObjectBuilder()
-        tool_obj.add_string("type", "function")
-        tool_obj.add_raw("function", function_obj.finish())
-        arr.add_raw(tool_obj.finish())
-    return arr.finish()
+            var obj = json.loads(data)
+            var choices = none_to_empty_list(obj.get("choices"))
+            if Int(py=builtins.len(choices)) == 0:
+                continue
+
+            var choice = choices[0]
+            var delta_obj = none_to_empty_dict(choice.get("delta"))
+            var finish_reason = String(none_to_empty_string(choice.get("finish_reason")))
+            var text_delta = String(none_to_empty_string(delta_obj.get("content")))
+
+            if text_delta.byte_length() > 0 or finish_reason.byte_length() > 0:
+                var text_chunk = OpenRouterChunk(text_delta, finish_reason, data)
+                _print_stream_chunk(text_chunk)
+                chunks.append(text_chunk.copy())
+
+            var tool_calls = none_to_empty_list(delta_obj.get("tool_calls"))
+            for i in range(Int(py=builtins.len(tool_calls))):
+                var tool_call = tool_calls[i]
+                var index = Int(py=tool_call.get("index", i))
+                var id = String(none_to_empty_string(tool_call.get("id")))
+                var function_obj = none_to_empty_dict(tool_call.get("function"))
+                var function_name = String(none_to_empty_string(function_obj.get("name")))
+                var arguments = String(none_to_empty_string(function_obj.get("arguments")))
+
+                var tool_chunk = OpenRouterChunk(
+                    "",
+                    finish_reason,
+                    data,
+                    index,
+                    id,
+                    function_name,
+                    arguments,
+                )
+                _print_stream_chunk(tool_chunk)
+                chunks.append(tool_chunk.copy())
+
+        return _assistant_message_from_chunks(chunks)
+
+    def stream_messages(
+        self,
+        model: String,
+        user_messages: List[String],
+        tools: List[OpenRouterToolSpec] = List[OpenRouterToolSpec](),
+        system_prompt: String = "",
+    ) raises:
+        var history = SessionHistory()
+        if system_prompt.byte_length() > 0:
+            history.append_system(system_prompt)
+        for message in user_messages:
+            history.append_user(message)
+        _ = self.create(model, history, tools)

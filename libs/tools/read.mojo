@@ -5,8 +5,8 @@ This keeps the tool simple while the rest of the transport/provider stack is
 native Mojo.
 """
 
-from collections import List
-from python import Python
+from std.collections import List
+from std.python import Python
 
 comptime DEFAULT_MAX_LINES = 2000
 comptime DEFAULT_MAX_BYTES = 50 * 1024
@@ -15,19 +15,19 @@ comptime DEFAULT_MAX_BYTES = 50 * 1024
 struct ReadTool:
     """Read file contents from the current working directory."""
 
-    fn __init__(out self):
+    def __init__(out self):
         pass
 
-    fn name(self) -> String:
+    def name(self) -> String:
         return "read"
 
-    fn description(self) -> String:
+    def description(self) -> String:
         return (
             "Read file contents. Parameters: path (string), offset (1-indexed optional line number), "
             "limit (optional number of lines). Output is truncated to 2000 lines or 50KB."
         )
 
-    fn parameters_json_schema(self) -> String:
+    def parameters_json_schema(self) -> String:
         return (
             "{"
             + "\"type\":\"object\"," 
@@ -40,36 +40,36 @@ struct ReadTool:
             + "}"
         )
 
-    fn execute(self, path: String, offset: Int = 1, limit: Int = DEFAULT_MAX_LINES) raises -> String:
+    def execute(self, path: String, offset: Int = 1, limit: Int = DEFAULT_MAX_LINES) raises -> String:
         return execute_read(path, offset, limit)
 
 
-fn execute_read(path: String, offset: Int = 1, limit: Int = DEFAULT_MAX_LINES) raises -> String:
+def execute_read(path: String, offset: Int = 1, limit: Int = DEFAULT_MAX_LINES) raises -> String:
     """Execute the read tool and return text output."""
     var py_os = Python.import_module("os")
     var py_builtins = Python.import_module("builtins")
 
     var clean_path = path
-    if len(clean_path) > 0 and clean_path.as_bytes()[0] == UInt8(ord("@")):
-        clean_path = String(clean_path[1:])
+    if clean_path.byte_length() > 0 and clean_path.as_bytes()[0] == UInt8(ord("@")):
+        clean_path = String(clean_path[byte=1:])
 
     var cwd = String(py_os.getcwd())
     var abs_path: String
-    if py_os.path.isabs(clean_path):
+    if Bool(py=py_os.path.isabs(clean_path)):
         abs_path = clean_path
     else:
         abs_path = String(py_os.path.join(cwd, clean_path))
 
-    if not py_os.path.exists(abs_path):
+    if not Bool(py=py_os.path.exists(abs_path)):
         raise Error("File not found: " + clean_path)
-    if py_os.path.isdir(abs_path):
+    if Bool(py=py_os.path.isdir(abs_path)):
         raise Error("Path is a directory: " + clean_path)
 
     var content = String(py_builtins.open(abs_path, "r", encoding="utf-8", errors="replace").read())
     return _slice_and_truncate(content, clean_path, offset, limit)
 
 
-fn _slice_and_truncate(content: String, display_path: String, offset: Int, limit: Int) -> String:
+def _slice_and_truncate(content: String, display_path: String, offset: Int, limit: Int) -> String:
     var lines = _split_lines(content)
     var start = 0
     if offset > 1:
@@ -89,8 +89,8 @@ fn _slice_and_truncate(content: String, display_path: String, offset: Int, limit
             out += "\n"
 
     var truncated = False
-    if len(out) > DEFAULT_MAX_BYTES:
-        out = String(out[:DEFAULT_MAX_BYTES])
+    if out.byte_length() > DEFAULT_MAX_BYTES:
+        out = String(out[byte=:DEFAULT_MAX_BYTES])
         truncated = True
     if end < len(lines):
         truncated = True
@@ -100,14 +100,14 @@ fn _slice_and_truncate(content: String, display_path: String, offset: Int, limit
     return out
 
 
-fn _split_lines(s: String) -> List[String]:
+def _split_lines(s: String) -> List[String]:
     var lines = List[String]()
     var pos = 0
-    while pos <= len(s):
+    while pos <= s.byte_length():
         var next_nl = s.find("\n", pos)
         if next_nl < 0:
-            lines.append(String(s[pos:]))
+            lines.append(String(s[byte=pos:]))
             break
-        lines.append(String(s[pos:next_nl]))
+        lines.append(String(s[byte=pos:next_nl]))
         pos = next_nl + 1
     return lines^
